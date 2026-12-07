@@ -13,49 +13,118 @@ class HttpError extends Error {
 // App status ids (app_status table)
 const AS = {
   APPLICATION_CREATED: 5,
+  CREATED: 14, // what the SPOC backend gives new applications
   INFO_FOR_REVIEW: 28,
   VAC_ACCOUNT_CREATION: 2,
   APPOINTMENT_MONITORING: 3,
   APPOINTMENT_BOOKED: 4,
   DOCUMENTS_IN_TL_REVIEW: 26,
+  DOCUMENTS_IN_CUSTOMER_REVIEW: 27,
 };
 
 // Task type ids (s_task table)
 const TASK_TYPE = {
-  SHARE_INFO_FORM_LINK: 7, // T2
-  INFO_FORM_REVIEW: 2, // T3
-  VAC_ACCOUNT_CREATION: 3, // T5
-  PREPARE_DOCUMENTS: 45, // T7
-  REVIEW_APPLICATION_INFO_TL: 47, // T4 (Team Lead's follow-up task)
+  SHARE_INFO_FORM_LINK: 7,
+  INFO_FORM_REVIEW: 2,
+  VAC_ACCOUNT_CREATION: 3,
+  PREPARE_DOCUMENTS: 45,
+  REVIEW_PREPARED_DOCUMENTS_TL: 46, // T8
+  REVIEW_APPLICATION_INFO_TL: 47, // T4
+  REVIEW_APPLICANT_INFO: 49, // T3, as created by the customer portal
 };
 
-// What a CSR may do per task type. T9 is intentionally not supported yet.
-// from/to = the only allowed application status move (null = no status change).
+// What a CSR may do per task.
+// from = application statuses the task may be completed in.
+// to   = status it moves to (null = no status change).
+// followUp = the task created for the case's Team Lead on completion.
 const CSR_TASK_RULES = {
-  [TASK_TYPE.SHARE_INFO_FORM_LINK]: { code: "T2", needsApplication: false, from: null, to: null },
-  [TASK_TYPE.INFO_FORM_REVIEW]: {
+  T2: { code: "T2", needsApplication: false, from: null, to: null },
+  T3: {
     code: "T3",
     needsApplication: true,
-    from: AS.APPLICATION_CREATED,
+    from: [AS.APPLICATION_CREATED, AS.CREATED],
     to: AS.INFO_FOR_REVIEW,
     event: "A6",
-    createTeamLeadTask: true,
+    followUp: {
+      code: "T4",
+      taskTypeId: TASK_TYPE.REVIEW_APPLICATION_INFO_TL,
+      describe: ({ applicationId }) => `Review Application Information. Application ID: ${applicationId}`,
+    },
   },
-  [TASK_TYPE.VAC_ACCOUNT_CREATION]: {
+  T5: {
     code: "T5",
     needsApplication: true,
-    from: AS.VAC_ACCOUNT_CREATION,
+    from: [AS.VAC_ACCOUNT_CREATION],
     to: AS.APPOINTMENT_MONITORING,
     event: "A9",
     needsVacCredentials: true,
   },
-  [TASK_TYPE.PREPARE_DOCUMENTS]: {
+  T7: {
     code: "T7",
     needsApplication: true,
-    from: AS.APPOINTMENT_BOOKED,
+    from: [AS.APPOINTMENT_BOOKED],
     to: AS.DOCUMENTS_IN_TL_REVIEW,
     event: "A11",
+    followUp: {
+      code: "T8",
+      taskTypeId: TASK_TYPE.REVIEW_PREPARED_DOCUMENTS_TL,
+      describe: ({ applicantName }) => `Review prepared documents for ${applicantName}`,
+    },
   },
+  // The Team Lead already moved the status; the CSR only sends the documents.
+  T9: { code: "T9", needsApplication: true, from: [AS.DOCUMENTS_IN_CUSTOMER_REVIEW], to: null },
+};
+
+// task_type_id alone is not enough: the Team Lead backend creates T5 with type 2
+// (also used for T3) and T9 with type 3 (also used for T5). Without changing the
+// DB, the fixed description text those backends write is what tells them apart.
+// If that wording changes there, change it here too.
+const resolveRule = ({ task_type_id: typeId, description }) => {
+  const text = description || "";
+  const isVacAccount = text.startsWith("Create VAC account");
+
+  switch (typeId) {
+    case TASK_TYPE.SHARE_INFO_FORM_LINK:
+      return CSR_TASK_RULES.T2;
+    case TASK_TYPE.INFO_FORM_REVIEW:
+      return isVacAccount ? CSR_TASK_RULES.T5 : CSR_TASK_RULES.T3;
+    case TASK_TYPE.REVIEW_APPLICANT_INFO:
+      return CSR_TASK_RULES.T3;
+    case TASK_TYPE.VAC_ACCOUNT_CREATION:
+      return text.startsWith("Send prepared application documents") ? CSR_TASK_RULES.T9 : CSR_TASK_RULES.T5;
+    case TASK_TYPE.PREPARE_DOCUMENTS:
+      return CSR_TASK_RULES.T7;
+    default:
+      return null;
+  }
+};
+
+// Why a task cannot be completed right now (null = it can).
+// Used by both the list/detail views and the complete call, so they always agree.
+const findBlocker = ({ rule, status, applicationId, appStatusId, teamLeadId }) => {
+  const block = (httpStatus, code, message) => ({ httpStatus, code, message });
+
+  if (!rule) {
+    return block(400, "TASK_NOT_SUPPORTED", "This task type cannot be completed from the CSR site");
+  }
+  if (!STATUS_FILTER.open.includes(status)) {
+    return block(409, "TASK_ALREADY_RESOLVED", `Task is already ${status}`);
+  }
+  if (rule.needsApplication) {
+    if (!applicationId) return block(409, "NO_APPLICATION", "Task is not linked to an application");
+    if (appStatusId == null) return block(404, "APPLICATION_NOT_FOUND", "Application not found");
+    if (!rule.from.includes(appStatusId)) {
+      return block(
+        409,
+        "INVALID_STATE_TRANSITION",
+        `Application must be in status ${rule.from.join(" or ")} to complete ${rule.code}; it is in ${appStatusId}`,
+      );
+    }
+  }
+  if (rule.followUp && !teamLeadId) {
+    return block(409, "NO_TEAM_LEAD", "No Team Lead is assigned to this case");
+  }
+  return null;
 };
 
 // s_user.user_role_type_id values (same ids as middleware/role.middleware.js)
@@ -83,13 +152,14 @@ const TASK_SELECT = `
          a.status_id AS application_status_id, st.label AS application_status_label,
          a.applicant_id,
          ap.first_name AS applicant_first_name, ap.surname AS applicant_surname,
-         c.lead_contact_id,
+         c.lead_contact_id, c.assigned_team_lead_user_id,
          ld.first_name AS lead_first_name, ld.surname AS lead_surname,
          f.form_id, f.status AS form_status, f.submitted_at AS form_submitted_at
     FROM task t
     JOIN b_case c ON c.case_id = t.case_id
 LEFT JOIN s_task s ON s.task_type_id = t.task_type_id
 LEFT JOIN b_applications a ON a.application_id = t.application_id
+      AND a.case_id = t.case_id AND a.discontinued_at IS NULL
 LEFT JOIN app_status st ON st.status_id = a.status_id
 LEFT JOIN b_contact ap ON ap.contact_id = a.applicant_id
 LEFT JOIN b_contact ld ON ld.contact_id = c.lead_contact_id
@@ -103,8 +173,18 @@ const shapeTask = (row) => {
     applicant_id, applicant_first_name, applicant_surname,
     lead_contact_id, lead_first_name, lead_surname,
     form_id, form_status, form_submitted_at,
+    assigned_team_lead_user_id,
     ...task
   } = row;
+
+  const rule = resolveRule(task);
+  const blocker = findBlocker({
+    rule,
+    status: task.status,
+    applicationId: task.application_id,
+    appStatusId: task.application_status_id,
+    teamLeadId: assigned_team_lead_user_id,
+  });
 
   return {
     ...task,
@@ -119,7 +199,9 @@ const shapeTask = (row) => {
     },
     form: form_id ? { formId: form_id, status: form_status, submittedAt: form_submitted_at } : null,
     state: STATUS_FILTER.resolved.includes(task.status) ? "resolved" : "open",
-    completable: Boolean(CSR_TASK_RULES[task.task_type_id]),
+    taskCode: rule?.code ?? null,
+    completable: !blocker,
+    blockedReason: blocker ? { error: blocker.code, message: blocker.message } : null,
   };
 };
 
@@ -185,40 +267,48 @@ const completeTaskService = async (csrUserId, taskId, body, ip) => {
       throw new HttpError(404, "TASK_NOT_FOUND", "Task not found");
     }
 
-    const rule = CSR_TASK_RULES[task.task_type_id];
-    if (!rule) {
-      throw new HttpError(400, "TASK_NOT_SUPPORTED", "This task type cannot be completed from the CSR site");
+    const rule = resolveRule(task);
+
+    let app = null;
+    if (rule?.needsApplication && task.application_id) {
+      const appRes = await client.query(
+        `SELECT a.application_id, a.status_id, ct.first_name, ct.surname
+           FROM b_applications a
+      LEFT JOIN b_contact ct ON ct.contact_id = a.applicant_id
+          WHERE a.application_id = $1 AND a.case_id = $2 AND a.discontinued_at IS NULL
+          FOR UPDATE OF a`,
+        [task.application_id, task.case_id],
+      );
+      app = appRes.rows[0] || null;
     }
-    if (!["pending", "in_progress"].includes(task.status)) {
-      throw new HttpError(409, "TASK_ALREADY_RESOLVED", `Task is already ${task.status}`);
+
+    // The CSR never picks a Team Lead (only the SPOC does, at case creation).
+    let teamLeadId = null;
+    if (rule?.followUp) {
+      const caseRes = await client.query(
+        `SELECT assigned_team_lead_user_id FROM b_case WHERE case_id = $1`,
+        [task.case_id],
+      );
+      teamLeadId = caseRes.rows[0]?.assigned_team_lead_user_id ?? null;
     }
-    if (rule.needsApplication && !task.application_id) {
-      throw new HttpError(409, "NO_APPLICATION", "Task is not linked to an application");
+
+    // Every state rule is checked before anything is written.
+    const blocker = findBlocker({
+      rule,
+      status: task.status,
+      applicationId: task.application_id,
+      appStatusId: app?.status_id,
+      teamLeadId,
+    });
+    if (blocker) {
+      throw new HttpError(blocker.httpStatus, blocker.code, blocker.message);
     }
-    if (rule.needsVacCredentials && (!vacAlias?.trim() || !vacPassword)) {
+    if (rule.needsVacCredentials && (typeof vacAlias !== "string" || !vacAlias.trim() || !vacPassword)) {
       throw new HttpError(400, "VAC_CREDENTIALS_REQUIRED", "vacAlias and vacPassword are required");
     }
 
-    // Move the application status (state rule check).
+    // Move the application status.
     if (rule.to !== null) {
-      const appRes = await client.query(
-        `SELECT application_id, status_id FROM b_applications
-          WHERE application_id = $1 AND case_id = $2 AND discontinued_at IS NULL
-          FOR UPDATE`,
-        [task.application_id, task.case_id],
-      );
-      const app = appRes.rows[0];
-      if (!app) {
-        throw new HttpError(404, "APPLICATION_NOT_FOUND", "Application not found");
-      }
-      if (app.status_id !== rule.from) {
-        throw new HttpError(
-          409,
-          "INVALID_STATE_TRANSITION",
-          `Application must be in status ${rule.from} to complete ${rule.code}; it is in ${app.status_id}`,
-        );
-      }
-
       if (rule.needsVacCredentials) {
         await client.query(
           `UPDATE b_applications
@@ -245,7 +335,7 @@ const completeTaskService = async (csrUserId, taskId, body, ip) => {
         [
           who,
           app.application_id,
-          String(rule.from),
+          String(app.status_id),
           String(rule.to),
           JSON.stringify({ event: rule.event, task_completed: rule.code }),
           task.task_id,
@@ -280,37 +370,45 @@ const completeTaskService = async (csrUserId, taskId, body, ip) => {
       ],
     );
 
-    // T3: the CSR never picks a Team Lead (only the SPOC does, at case creation).
-    // We just hand over to the Team Lead already stored on the case.
+    // Hand over to the Team Lead stored on the case (T3 -> T4, T7 -> T8).
     let teamLeadTaskId = null;
-    if (rule.createTeamLeadTask) {
-      const caseRes = await client.query(
-        `SELECT assigned_team_lead_user_id FROM b_case WHERE case_id = $1`,
-        [task.case_id],
+    if (rule.followUp) {
+      const { code, taskTypeId, describe } = rule.followUp;
+
+      // Don't give the Team Lead a second copy of a task that is still open.
+      const existing = await client.query(
+        `SELECT task_id FROM task
+          WHERE application_id = $1 AND task_type_id = $2 AND assigned_to_user_id = $3
+            AND status = ANY($4) AND discontinued_at IS NULL
+          ORDER BY task_id DESC
+          LIMIT 1`,
+        [task.application_id, taskTypeId, teamLeadId, STATUS_FILTER.open],
       );
-      const teamLeadId = caseRes.rows[0]?.assigned_team_lead_user_id;
-      if (!teamLeadId) {
-        throw new HttpError(409, "NO_TEAM_LEAD", "No Team Lead is assigned to this case");
+      teamLeadTaskId = existing.rows[0]?.task_id ?? null;
+
+      if (!teamLeadTaskId) {
+        const description = describe({
+          applicationId: task.application_id,
+          applicantName: fullName(app.first_name, app.surname),
+        });
+        const created = await client.query(
+          `INSERT INTO task
+             (case_id, application_id, task_type_id, assigned_to_user_id, role_required,
+              status, description, created_by_user_id, created_by)
+           VALUES ($1,$2,$3,$4,'Team Lead','pending',$5,$6,$7)
+           RETURNING task_id`,
+          [task.case_id, task.application_id, taskTypeId, teamLeadId, description, csrUserId, who],
+        );
+        teamLeadTaskId = created.rows[0].task_id;
+
+        await client.query(
+          `INSERT INTO system_log
+             (performed_by, table_name, record_id, action_type, new_state, reason,
+              task_id, case_id, application_id, ip_address)
+           VALUES ($1,'task',$2,'TASK_CREATED','pending',$3,$2,$4,$5,$6)`,
+          [who, teamLeadTaskId, `${code} created for Team Lead after CSR completed ${rule.code}`, task.case_id, task.application_id, ip || null],
+        );
       }
-
-      const description = `Review Application Information. Application ID: ${task.application_id}`;
-      const created = await client.query(
-        `INSERT INTO task
-           (case_id, application_id, task_type_id, assigned_to_user_id, role_required,
-            status, description, created_by_user_id, created_by)
-         VALUES ($1,$2,$3,$4,'Team Lead','pending',$5,$6,$7)
-         RETURNING task_id`,
-        [task.case_id, task.application_id, TASK_TYPE.REVIEW_APPLICATION_INFO_TL, teamLeadId, description, csrUserId, who],
-      );
-      teamLeadTaskId = created.rows[0].task_id;
-
-      await client.query(
-        `INSERT INTO system_log
-           (performed_by, table_name, record_id, action_type, new_state, reason,
-            task_id, case_id, application_id, ip_address)
-         VALUES ($1,'task',$2,'TASK_CREATED','pending',$3,$2,$4,$5,$6)`,
-        [who, teamLeadTaskId, `T4 created for Team Lead after CSR completed ${rule.code}`, task.case_id, task.application_id, ip || null],
-      );
     }
 
     await client.query("COMMIT");
@@ -320,7 +418,7 @@ const completeTaskService = async (csrUserId, taskId, body, ip) => {
       taskCode: rule.code,
       taskStatus: "completed",
       application:
-        rule.to === null ? null : { applicationId: task.application_id, oldStatusId: rule.from, newStatusId: rule.to },
+        rule.to === null ? null : { applicationId: task.application_id, oldStatusId: app.status_id, newStatusId: rule.to },
       teamLeadTaskId,
     };
   } catch (error) {

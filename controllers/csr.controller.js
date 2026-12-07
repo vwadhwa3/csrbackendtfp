@@ -6,6 +6,10 @@ const {
   prepareApplicationService,
   getPreparedDocumentsService,
 } =require("../services/csr.service");
+const {
+  listMyApplicationsService,
+  getMyApplicationService,
+} = require("../services/csrApplication.service");
 
 const parseId = (value, name) => {
   const id = Number(value);
@@ -72,6 +76,30 @@ const completeTask = async (req, res) => {
   }
 };
 
+// GET /api/csr/applications?caseId=
+const listMyApplications = async (req, res) => {
+  try {
+    const caseId =
+      req.query.caseId !== undefined ? parseId(req.query.caseId, "caseId") : undefined;
+    const applications = await listMyApplicationsService(req.user.user_id, { caseId });
+
+    return res.status(200).json({ success: true, count: applications.length, applications });
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
+// GET /api/csr/applications/:applicationId
+const getApplication = async (req, res) => {
+  try {
+    const applicationId = parseId(req.params.applicationId, "applicationId");
+    const application = await getMyApplicationService(req.user.user_id, applicationId);
+    return res.status(200).json({ success: true, application });
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
 // POST /api/csr/applications/:applicationId/prepare
 // First call creates the Google Doc (+ invoice); later calls return the same ones.
 const prepareApplication = async (req, res) => {
@@ -96,4 +124,12 @@ const getPreparedDocuments = async (req, res) => {
   }
 };
 
-module.exports = { listMyTasks, getTask, completeTask, prepareApplication, getPreparedDocuments };
+module.exports = {
+  listMyTasks,
+  getTask,
+  completeTask,
+  listMyApplications,
+  getApplication,
+  prepareApplication,
+  getPreparedDocuments,
+};
