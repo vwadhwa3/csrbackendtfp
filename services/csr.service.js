@@ -25,12 +25,13 @@ const AS = {
 // Task type ids (s_task table)
 const TASK_TYPE = {
   SHARE_INFO_FORM_LINK: 7,
-  INFO_FORM_REVIEW: 2,
-  VAC_ACCOUNT_CREATION: 3,
-  PREPARE_DOCUMENTS: 45,
+  INFO_FORM_REVIEW: 2, // T3
+  VAC_ACCOUNT_CREATION: 3, // T5
+  PREPARE_DOCUMENTS: 45, // T7
   REVIEW_PREPARED_DOCUMENTS_TL: 46, // T8
   REVIEW_APPLICATION_INFO_TL: 47, // T4
   REVIEW_APPLICANT_INFO: 49, // T3, as created by the customer portal
+  SEND_DOCS_TO_CUSTOMER_LEAD: 50, // T9
 };
 
 // What a CSR may do per task.
@@ -75,10 +76,9 @@ const CSR_TASK_RULES = {
   T9: { code: "T9", needsApplication: true, from: [AS.DOCUMENTS_IN_CUSTOMER_REVIEW], to: null },
 };
 
-// task_type_id alone is not enough: the Team Lead backend creates T5 with type 2
-// (also used for T3) and T9 with type 3 (also used for T5). Without changing the
-// DB, the fixed description text those backends write is what tells them apart.
-// If that wording changes there, change it here too.
+// Every task type now has its own id. Older Team Lead backend builds created T5
+// with type 2 (T3's type) and T9 with type 3 (T5's type); until all of those are
+// gone, the fixed description text they write still tells them apart.
 const resolveRule = ({ task_type_id: typeId, description }) => {
   const text = description || "";
   const isVacAccount = text.startsWith("Create VAC account");
@@ -94,6 +94,8 @@ const resolveRule = ({ task_type_id: typeId, description }) => {
       return text.startsWith("Send prepared application documents") ? CSR_TASK_RULES.T9 : CSR_TASK_RULES.T5;
     case TASK_TYPE.PREPARE_DOCUMENTS:
       return CSR_TASK_RULES.T7;
+    case TASK_TYPE.SEND_DOCS_TO_CUSTOMER_LEAD:
+      return CSR_TASK_RULES.T9;
     default:
       return null;
   }
