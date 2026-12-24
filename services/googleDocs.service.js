@@ -3,8 +3,8 @@ const { GoogleAuth } = require("google-auth-library");
 // Thin Google Drive/Docs wrapper (REST via google-auth-library, no extra SDK).
 //
 // Env:
-//   GOOGLE_SERVICE_ACCOUNT_JSON   service-account key JSON (raw JSON or base64 of it)
-//                                 (or GOOGLE_APPLICATION_CREDENTIALS = path to the key file)
+//   GOOGLE_SERVICE_ACCOUNT_KEY_PATH  path to the service-account key file (e.g. ./google-service-account.json)
+//                                 (or GOOGLE_SERVICE_ACCOUNT_JSON = the key JSON itself, raw or base64)
 //   GOOGLE_DRIVE_FOLDER_ID        folder (or shared drive folder) the docs are created in
 //   GOOGLE_IMPERSONATE_USER       optional: Workspace user to act as (domain-wide delegation)
 //   GOOGLE_REQUEST_TIMEOUT_MS     optional, default 15000
@@ -50,12 +50,14 @@ const getClient = () => {
     } catch (error) {
       throw new GoogleDocsError("GOOGLE_NOT_CONFIGURED", "GOOGLE_SERVICE_ACCOUNT_JSON is not valid", error);
     }
-    if (!credentials && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+    const keyFile = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH;
+    if (!credentials && !keyFile && !process.env.GOOGLE_APPLICATION_CREDENTIALS) {
       throw new GoogleDocsError("GOOGLE_NOT_CONFIGURED", "Google Docs credentials are not configured");
     }
 
     const auth = new GoogleAuth({
       ...(credentials ? { credentials } : {}),
+      ...(keyFile ? { keyFile } : {}),
       scopes: ["https://www.googleapis.com/auth/drive"],
       ...(process.env.GOOGLE_IMPERSONATE_USER ? { clientOptions: { subject: process.env.GOOGLE_IMPERSONATE_USER } } : {}),
     });
@@ -88,9 +90,14 @@ const wrap = (error) => {
 const docUrl = (fileId) => `https://docs.google.com/document/d/${fileId}/edit`;
 
 // Best effort; used to undo a half-finished create so no orphan doc is left.
+// Moves the file to trash: a Shared Drive "Content manager" can trash but not hard-delete.
 const deleteDocument = async (fileId) => {
   try {
-    await request({ url: `${DRIVE}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, method: "DELETE" });
+    await request({
+      url: `${DRIVE}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+      method: "PATCH",
+      data: { trashed: true },
+    });
     return true;
   } catch (error) {
     console.error("Google cleanup failed for", fileId, error?.response?.data?.error?.message || error.message);
@@ -108,9 +115,8 @@ const createDocument = async ({ title, html, editorEmails }) => {
       name: title,
       mimeType: "application/vnd.google-apps.document",
       parents: [process.env.GOOGLE_DRIVE_FOLDER_ID],
-      // Viewers/commenters cannot download, print or copy; editors cannot re-share.
-      copyRequiresWriterPermission: true,
-      writersCanShare: false,
+      // "No download" and re-sharing are set once in the Shared Drive's settings
+      // (Google refuses these per-file flags on Shared Drive items).
     };
     const body =
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
